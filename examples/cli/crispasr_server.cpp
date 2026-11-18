@@ -34,6 +34,7 @@
 #include "../json.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -270,25 +271,72 @@ static bool check_cancel(const std::string& cancel_url) {
     }
 }
 
-// Centre of the quietest 20 ms in pcm[lo, hi), as a sample index. Window edges go here: see fill_word_gaps.
+// Centre of the quietest 400 ms in pcm[lo, hi) (or of the whole range, if shorter), as a sample index.
+// Window edges go here: see fill_word_gaps. Not the quietest 20 ms: noise-gated audiobooks hold ~1700
+// digital-zero gaps of 10-80 ms an hour, most inside words (stop closures), and a cut there splits the
+// word so each chunk finishes it - "rapidly. rapidly". On one gated book that was 11 doubled words at 129
+// cuts; 400 ms took it to 1, with no change on ungated books.
 static int quietest_point(const float* pcm, int n_samples, int lo, int hi) {
-    const int frame = 320;
+    const int hop = 160, win_hops = 40;
     lo = std::max(0, lo);
     hi = std::min(n_samples, hi);
+    const int n_hops = (hi - lo) / hop;
     // Not (lo + hi) / 2: past 2^30 samples (18.6 h) the sum overflows, and GCC then drops the search and
     // returns 0, so the chunk length comes out as minus the file offset and the worker dies.
-    int best = std::clamp(lo + (hi - lo) / 2, 0, n_samples);
-    double best_e = -1.0;
-    for (int x = lo; x <= hi - frame; x += frame / 2) {
-        double e = 0.0;
-        for (int i = x; i < x + frame; i++)
-            e += (double)pcm[i] * pcm[i];
-        if (best_e < 0.0 || e < best_e) {
-            best_e = e;
-            best = x + frame / 2;
+    if (n_hops <= 0)
+        return std::clamp(lo + (hi - lo) / 2, 0, n_samples);
+    std::vector<double> e(n_hops);
+    for (int k = 0; k < n_hops; k++) {
+        double s = 0.0;
+        for (int i = lo + k * hop; i < lo + (k + 1) * hop; i++)
+            s += (double)pcm[i] * pcm[i];
+        e[k] = s;
+    }
+    const int w = std::min(win_hops, n_hops);
+    double sum = 0.0;
+    for (int k = 0; k < w; k++)
+        sum += e[k];
+    double best_e = sum;
+    int best_k = 0;
+    for (int k = 1; k + w <= n_hops; k++) {
+        sum += e[k + w - 1] - e[k - 1];
+        if (sum < best_e) {
+            best_e = sum;
+            best_k = k;
         }
     }
-    return best;
+    return lo + best_k * hop + w * hop / 2;
+}
+
+// Rebuilds segs from a flat word and token list, re-cut into one segment per chunk_cs, in time order, as
+// the main pass produces them.
+static void resegment(std::vector<crispasr_segment>& segs, std::vector<crispasr_word> words,
+                      std::vector<crispasr_token> tokens, int64_t end_cs, int64_t chunk_cs) {
+    auto by_t0 = [](const auto& x, const auto& y) { return x.t0 < y.t0; };
+    std::stable_sort(words.begin(), words.end(), by_t0);
+    std::stable_sort(tokens.begin(), tokens.end(), by_t0);
+    std::vector<crispasr_segment> out;
+    const std::string speaker = segs.empty() ? std::string() : segs.front().speaker;
+    size_t wi = 0, ti = 0;
+    for (int64_t c0 = 0; c0 < end_cs || wi < words.size(); c0 += chunk_cs) {
+        const int64_t c1 = c0 + chunk_cs;
+        crispasr_segment sg;
+        sg.speaker = speaker;
+        for (; wi < words.size() && (words[wi].t0 < c1 || c1 >= end_cs); wi++) {
+            if (!sg.text.empty())
+                sg.text += ' ';
+            sg.text += words[wi].text;
+            sg.words.push_back(words[wi]);
+        }
+        for (; ti < tokens.size() && (tokens[ti].t0 < c1 || c1 >= end_cs); ti++)
+            sg.tokens.push_back(tokens[ti]);
+        if (sg.words.empty())
+            continue;
+        sg.t0 = sg.words.front().t0;
+        sg.t1 = sg.words.back().t1;
+        out.push_back(std::move(sg));
+    }
+    segs = std::move(out);
 }
 
 // Parakeet's encoder sometimes decides, deterministically for a given input window, that the rest of
@@ -432,34 +480,9 @@ static gap_fill_stats fill_word_gaps(std::vector<crispasr_segment>& segs, const 
     if (new_words.empty())
         return st;
 
-    // Re-cut into one segment per chunk, in time order, as the main pass produces them.
     words.insert(words.end(), new_words.begin(), new_words.end());
     tokens.insert(tokens.end(), new_tokens.begin(), new_tokens.end());
-    auto by_t0 = [](const auto& x, const auto& y) { return x.t0 < y.t0; };
-    std::stable_sort(words.begin(), words.end(), by_t0);
-    std::stable_sort(tokens.begin(), tokens.end(), by_t0);
-    std::vector<crispasr_segment> out;
-    const std::string speaker = segs.empty() ? std::string() : segs.front().speaker;
-    size_t wi = 0, ti = 0;
-    for (int64_t c0 = 0; c0 < end_cs || wi < words.size(); c0 += chunk_cs) {
-        const int64_t c1 = c0 + chunk_cs;
-        crispasr_segment sg;
-        sg.speaker = speaker;
-        for (; wi < words.size() && (words[wi].t0 < c1 || c1 >= end_cs); wi++) {
-            if (!sg.text.empty())
-                sg.text += ' ';
-            sg.text += words[wi].text;
-            sg.words.push_back(words[wi]);
-        }
-        for (; ti < tokens.size() && (tokens[ti].t0 < c1 || c1 >= end_cs); ti++)
-            sg.tokens.push_back(tokens[ti]);
-        if (sg.words.empty())
-            continue;
-        sg.t0 = sg.words.front().t0;
-        sg.t1 = sg.words.back().t1;
-        out.push_back(std::move(sg));
-    }
-    segs = std::move(out);
+    resegment(segs, std::move(words), std::move(tokens), end_cs, chunk_cs);
     return st;
 }
 
@@ -534,6 +557,113 @@ static bool decode_window(const std::string& path, double start_s, double len_s,
 }
 #endif
 
+// A chunk edge just before a word can leave that word on both sides of the cut: the chunk ending there
+// hears its onset and finishes it, the next one hears it whole ("the west and and south"). Pause-snapped
+// 400 ms cuts make that rare (3 in ~4 h of audiobooks), and it is the one seam error the transcript itself
+// flags: the same word either side. Each such seam is re-decoded with ~10 s of context on both sides and
+// the words around it replaced. Real repeats ("Yes. Yes,") come back as they were.
+struct seam_check_stats {
+    int checked = 0, changed = 0;
+    bool cancelled = false, worker_died = false;
+};
+
+static std::string seam_key(const std::string& w) {
+    std::string k;
+    for (unsigned char c : w)
+        if (std::isalnum(c) || c == '\'' || c >= 0x80)
+            k += (char)std::tolower(c);
+    return k;
+}
+
+template <typename RunOne, typename Cancelled>
+static seam_check_stats recheck_seams(std::vector<crispasr_segment>& segs, const float* pcm, int n_samples,
+                                      const std::vector<int>& seams, int chunk_samples, RunOne&& run_one,
+                                      Cancelled&& cancelled) {
+    seam_check_stats st;
+    const int SR = 16000;
+    // Context either side of the seam; the window stays within one chunk, so peak VRAM is unchanged.
+    const int ctx = std::min(10 * SR, chunk_samples / 2 - SR);
+    if (seams.empty() || ctx < 4 * SR)
+        return st;
+    std::vector<crispasr_word> words;
+    std::vector<crispasr_token> tokens;
+    for (const auto& sg : segs) {
+        words.insert(words.end(), sg.words.begin(), sg.words.end());
+        tokens.insert(tokens.end(), sg.tokens.begin(), sg.tokens.end());
+    }
+    if (words.empty())
+        return st;
+    auto by_t0 = [](const auto& x, const auto& y) { return x.t0 < y.t0; };
+    std::stable_sort(words.begin(), words.end(), by_t0);
+    std::stable_sort(tokens.begin(), tokens.end(), by_t0);
+    bool any = false;
+    for (int c : seams) {
+        const int64_t c_cs = (int64_t)c * 100 / SR;
+        auto it = std::lower_bound(words.begin(), words.end(), c_cs,
+                                   [](const crispasr_word& w, int64_t t) { return w.t0 < t; });
+        if (it == words.begin() || it == words.end())
+            continue;
+        const std::string k = seam_key(it->text);
+        if (k.empty() || k != seam_key((it - 1)->text))
+            continue;
+        if (cancelled()) {
+            st.cancelled = true;
+            break;
+        }
+        const int s0 = quietest_point(pcm, n_samples, c - ctx - SR, c - ctx + SR);
+        const int s1 = quietest_point(pcm, n_samples, c + ctx - SR, c + ctx + SR);
+        // Splice edges: pauses well inside the window, so every replaced word had context on both sides.
+        const int64_t p0 = (int64_t)quietest_point(pcm, n_samples, c - ctx * 6 / 10, c - ctx * 3 / 10) * 100 / SR;
+        const int64_t p1 = (int64_t)quietest_point(pcm, n_samples, c + ctx * 3 / 10, c + ctx * 6 / 10) * 100 / SR;
+        if (s1 - s0 < SR || p1 <= p0)
+            continue;
+        bool died = false;
+        auto got = run_one(pcm + s0, s1 - s0, (int64_t)s0 * 100 / SR, &died);
+        st.checked++;
+        if (died) {
+            st.worker_died = true;
+            break;
+        }
+        auto inside = [&](int64_t x0, int64_t x1) {
+            const int64_t mid = (x0 + x1) / 2;
+            return mid >= p0 && mid <= p1;
+        };
+        std::vector<crispasr_word> nw;
+        std::vector<crispasr_token> nt;
+        for (const auto& sg : got) {
+            for (const auto& w : sg.words)
+                if (inside(w.t0, w.t1))
+                    nw.push_back(w);
+            for (const auto& tk : sg.tokens)
+                if (tk.t0 >= 0 && inside(tk.t0, tk.t1))
+                    nt.push_back(tk);
+        }
+        // Hearing nothing there is a failed decode, not a fix.
+        if (nw.empty())
+            continue;
+        std::vector<crispasr_word> ow;
+        for (const auto& w : words)
+            if (!inside(w.t0, w.t1))
+                ow.push_back(w);
+        std::vector<crispasr_token> ot;
+        for (const auto& tk : tokens)
+            if (tk.t0 < 0 || !inside(tk.t0, tk.t1))
+                ot.push_back(tk);
+        ow.insert(ow.end(), nw.begin(), nw.end());
+        ot.insert(ot.end(), nt.begin(), nt.end());
+        std::stable_sort(ow.begin(), ow.end(), by_t0);
+        std::stable_sort(ot.begin(), ot.end(), by_t0);
+        words = std::move(ow);
+        tokens = std::move(ot);
+        st.changed++;
+        any = true;
+    }
+    if (any)
+        resegment(segs, std::move(words), std::move(tokens), (int64_t)n_samples * 100 / SR,
+                  (int64_t)chunk_samples * 100 / SR);
+    return st;
+}
+
 struct pcm_pass {
     std::vector<crispasr_segment> segs; // centiseconds from pcm[0]
     int consumed = 0;                   // samples transcribed; a pause cut unless it is the whole buffer
@@ -549,6 +679,7 @@ static pcm_pass transcribe_pcm(const float* pcm, int n_samples, int stop_at, int
     const int SR = 16000;
     pcm_pass out;
     bool worker_died = false;
+    std::vector<int> seams; // chunk cuts, as sample offsets
     if (n_samples <= max_chunk_samples) {
         // Short audio — single pass; no cancel checkpoint mid-chunk
         // (the encoder owns the GPU for the duration of one transcribe
@@ -577,8 +708,10 @@ static pcm_pass transcribe_pcm(const float* pcm, int n_samples, int stop_at, int
             }
             chunk_len = std::min(max_chunk_samples, n_samples - offset);
             // Both ends of every chunk sit in a pause; see fill_word_gaps for why.
-            if (offset + chunk_len < n_samples)
+            if (offset + chunk_len < n_samples) {
                 chunk_len = quietest_point(pcm, n_samples, offset + chunk_len - 4 * SR, offset + chunk_len) - offset;
+                seams.push_back(offset + chunk_len);
+            }
             int64_t t_offset_cs = (int64_t)((double)offset / SR * 100.0);
             auto tc0 = std::chrono::steady_clock::now();
             auto chunk_segs = run_one(pcm + offset, chunk_len, t_offset_cs, &worker_died);
@@ -595,6 +728,22 @@ static pcm_pass transcribe_pcm(const float* pcm, int n_samples, int stop_at, int
             }
         }
         out.consumed = offset;
+    }
+
+    // A cut at or past `consumed` is where the next window starts; its check belongs to that window.
+    while (!seams.empty() && seams.back() >= out.consumed)
+        seams.pop_back();
+    if (!out.preempted && !seams.empty()) {
+        auto ss = recheck_seams(out.segs, pcm, out.consumed, seams, max_chunk_samples, run_one,
+                                [&] { return check_cancel(cancel_url); });
+        if (ss.checked)
+            fprintf(stderr, "crispasr-server: seam check: %d of %zu seams re-decoded, %d changed\n", ss.checked,
+                    seams.size(), ss.changed);
+        if (ss.worker_died) {
+            out.error = "worker died during seam check: " + worker->last_error();
+            return out;
+        }
+        out.preempted = ss.cancelled;
     }
 
     if (!out.preempted) {
