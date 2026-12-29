@@ -559,9 +559,12 @@ static bool decode_window(const std::string& path, double start_s, double len_s,
 
 // A chunk edge just before a word can leave that word on both sides of the cut: the chunk ending there
 // hears its onset and finishes it, the next one hears it whole ("the west and and south"). Pause-snapped
-// 400 ms cuts make that rare (3 in ~4 h of audiobooks), and it is the one seam error the transcript itself
-// flags: the same word either side. Each such seam is re-decoded with ~10 s of context on both sides and
-// the words around it replaced. Real repeats ("Yes. Yes,") come back as they were.
+// 400 ms cuts make that rare (3 in ~4 h of audiobooks), and the transcript itself flags it: the same word
+// either side. The other seam error is a guess at how the sentence goes on, made in the pause the chunk ends
+// in ("it was icy cold, and | It steamed"): an unpunctuated word, then a capital. Each such seam is re-decoded
+// with ~10 s of context on both sides and the words around it replaced. Real repeats ("Yes. Yes,") come back
+// as they were. On six audiobook hours this re-decodes 6% of seams (-4% speed) and halves the added words;
+// re-decoding every seam gets nearly all of them but costs 42% and changes ~200 other words.
 struct seam_check_stats {
     int checked = 0, changed = 0;
     bool cancelled = false, worker_died = false;
@@ -573,6 +576,17 @@ static std::string seam_key(const std::string& w) {
         if (std::isalnum(c) || c == '\'' || c >= 0x80)
             k += (char)std::tolower(c);
     return k;
+}
+
+static bool seam_suspect(const std::string& before, const std::string& after) {
+    const std::string k = seam_key(after);
+    if (k.empty())
+        return false;
+    if (k == seam_key(before))
+        return true;
+    const char last = before.empty() ? '.' : before.back();
+    return (std::isalnum((unsigned char)last) || last == '\'') && std::isupper((unsigned char)after.front()) &&
+           k != "i" && k.rfind("i'", 0) != 0;
 }
 
 template <typename RunOne, typename Cancelled>
@@ -603,8 +617,7 @@ static seam_check_stats recheck_seams(std::vector<crispasr_segment>& segs, const
                                    [](const crispasr_word& w, int64_t t) { return w.t0 < t; });
         if (it == words.begin() || it == words.end())
             continue;
-        const std::string k = seam_key(it->text);
-        if (k.empty() || k != seam_key((it - 1)->text))
+        if (!seam_suspect((it - 1)->text, it->text))
             continue;
         if (cancelled()) {
             st.cancelled = true;
